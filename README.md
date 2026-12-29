@@ -5,9 +5,9 @@
 *A frame from the Mac preview, which runs the same Blood code as the PS5.*
 
 A PS5 full of blood. Tilt the controller and it sloshes. The physics, graphics and sound are written in [Blood](https://github.com/anomalyco/blood)
-and run live on the console's CPU: 14,000 particles, 1080p, no GPU.
+and run live on the console's CPU: 14,000 particles at 60 fps, with no GPU rendering. The blood's shape is worked out at 960×540, then lit at full 1080p.
 
-A small layer of C opens the screen, controller and speakers and runs the threads. Blood has no PS5 target, so the build compiles its Linux x86-64
+About 420 lines of C open the screen, controller and speakers, turn controller input into forces, run the threads and copy finished frames to the display. Blood has no PS5 target, so the build compiles its Linux x86-64
 output for the PS5 and answers the few Linux libc calls in `ps5/compat.c`.
 
 **You need a console that can already run homebrew apps.** There is no jailbreak or exploit here, and no help with one.
@@ -30,10 +30,10 @@ Needs an Apple silicon Mac, Blood 0.0.26, Clang and ffmpeg. `./build-mac.sh` ren
 
 ## Build for PS5
 
-1. Install Blood 0.0.26 and LLVM 18 (`brew install llvm@18`). Set `LLVM_BIN` if LLVM is somewhere else.
+1. Install Blood 0.0.26, the Xcode command line tools and LLVM 18 (`brew install llvm@18`). Set `LLVM_BIN` if LLVM is somewhere else.
 2. Download [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk/releases) v0.50, unpack it, and set `PS5_PAYLOAD_SDK` to that folder.
 3. Run `./build-ps5.sh`. The app lands in `dist/PPSA96666`.
-4. With an FTP server on port 2121 of the console, run `./deploy.sh <ps5-ip>`. It copies the app to `/data/homebrew`, where ShadowMount+ finds it.
+4. With an FTP server on port 2121 of the console, run `./deploy.sh <ps5-ip>`. It copies the app to `/data/homebrew`, where ShadowMount+ (needed on the console) finds it.
 
 Built on macOS and run on firmware 14.10. Other setups are untested. Frame timings land in `/data/blood-tank.log` on the console.
 
