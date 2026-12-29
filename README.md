@@ -1,5 +1,9 @@
 # Blood Tank
 
+![Blood pours over the word BLOOD while the Blood mascot stands on top](docs/screenshot.jpg)
+
+*A frame from the Mac preview, which runs the same Blood code as the PS5.*
+
 A PS5 full of blood. Tilt the controller and it sloshes. The physics, graphics and sound are written in [Blood](https://github.com/anomalyco/blood)
 and run live on the console's CPU: 14,000 particles, 1080p, no GPU.
 
