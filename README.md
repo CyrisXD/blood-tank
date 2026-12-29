@@ -4,6 +4,8 @@
 
 *A frame from the Mac preview, which runs the same Blood code as the PS5.*
 
+**[Read the write-up](https://sudolabs.nz/blog/blood-tank-blood-lang-on-ps5)**, with a video of it running on a PS5.
+
 A PS5 full of blood. Tilt the controller and it sloshes. The physics, graphics and sound are written in [Blood](https://github.com/anomalyco/blood)
 and run live on the console's CPU: 14,000 particles at 60 fps, with no GPU rendering. The blood's shape is worked out at 960×540, then lit at full 1080p.
 
