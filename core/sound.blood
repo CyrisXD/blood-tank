@@ -1,0 +1,61 @@
+/// The heart and the slosh, synthesized a buffer at a time.
+namespace tank
+
+/// 66 bpm.
+const PERIOD: f32 = 0.909
+
+@inline
+fn thump(t: f32, pitch: f32) -> f32 {
+    if t < 0.0 || t > 0.4 { return 0.0 }
+    let env = std.f32.exp(-t * 16.0) * std.f32.min(t * 400.0, 1.0)
+    let body = std.f32.sin(std.f32.TAU * (pitch * t + 1.6 * (1.0 - std.f32.exp(-t * 28.0)))) * env
+    // A knock around 200 Hz carries the beat on phone speakers.
+    let knock = std.f32.sin(std.f32.TAU * pitch * 4.3 * t) * std.f32.exp(-t * 34.0) * std.f32.min(t * 600.0, 1.0)
+    body + knock * 0.55
+}
+
+/// Heart pressure 0..1 at time `t`: drives the light bar, the rumble and the glow.
+@export("tank_beat")
+pub fn beat(t: f32) -> f32 {
+    let p = std.f32.rem_euclid(t, PERIOD)
+    let a = std.f32.exp(-p * 11.0)
+    let b = if p > 0.27 { std.f32.exp(-(p - 0.27) * 13.0) * 0.6 } else { 0.0 }
+    std.f32.min(a + b, 1.0)
+}
+
+/// The shockwave: a falling boom under a short crack. `t` is seconds since it hit.
+@inline
+fn boom(t: f32, white: f32) -> f32 {
+    if t < 0.0 || t > 1.5 { return 0.0 }
+    let low = std.f32.sin(std.f32.TAU * (34.0 * t + 5.0 * (1.0 - std.f32.exp(-t * 14.0)))) * std.f32.exp(-t * 3.2)
+    low * 1.1 + white * std.f32.exp(-t * 26.0) * 0.8
+}
+
+/// Fill interleaved stereo. `mem` keeps [filter1, filter2, seed, level, seconds since the shockwave] between calls.
+@export("tank_audio")
+pub fn audio(mut out: [i16], mut mem: [f32], t0: f32, slosh: f32) {
+    let seed = mem[2].to_u32()
+    for i in 0..out.len() / 2 {
+        let p = std.f32.rem_euclid(t0 + i.to_f32() / 48000.0, PERIOD)
+        let heart = thump(p, 46.0) * 0.85 + thump(p - 0.27, 58.0) * 0.5
+        seed = (seed * 1229 + 2731) % 262144
+        let white = seed.to_f32() / 131072.0 - 1.0
+        mem[3] += (slosh - mem[3]) * 0.00015
+        let cut = 0.010 + mem[3] * 0.075
+        mem[0] += (white - mem[0]) * cut
+        mem[1] += (mem[0] - mem[1]) * cut
+        let hit = boom(mem[4], white)
+        mem[4] = std.f32.min(mem[4] + 1.0 / 48000.0, 9.0)
+        let wet = (mem[1] * 3.2 + (mem[0] - mem[1]) * 0.9) * mem[3]
+        let v = std.f32.clamp(heart * 0.75 * (1.0 - std.f32.min(std.f32.abs(hit), 0.7)) + wet + hit * 0.8, -1.0, 1.0)
+        let q = (v * 30000.0).to_i32().to_i16()
+        out[i * 2] = q
+        out[i * 2 + 1] = q
+    }
+    mem[2] = seed.to_f32()
+}
+
+test "the heart peaks on the beat" {
+    assert beat(0.0) == 1.0
+    assert beat(0.8) < 0.1
+}

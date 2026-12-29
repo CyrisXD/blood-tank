@@ -1,0 +1,302 @@
+/// Software renderer: splat particles to a half-resolution field, then light it at full resolution.
+namespace tank
+
+const FW: u64 = 960
+const FH: u64 = 540
+const EDGE: f32 = 1.8
+
+/// Splat thickness and speed for field rows `y0..`; `out` and `spd` hold whole rows.
+@export("tank_splat")
+pub fn splat(x: [f32], y: [f32], vx: [f32], vy: [f32], cells: [u32], y0: u64, mut out: [f32], mut spd: [f32]) {
+    for k in 0..out.len() {
+        out[k] = 0.0
+        spd[k] = 0.0
+    }
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let rows = out.len() / FW
+    let first = cell_of(y0.to_f32() * 2.0 - 32.0, ROWS)
+    let last = cell_of((y0 + rows).to_f32() * 2.0 + 32.0, ROWS)
+    for i in cells[first * COLS].to_u64()..cells[(last + 1) * COLS].to_u64() {
+        let cx = x[i] * 0.5
+        let cy = y[i] * 0.5
+        let sp = std.f32.hypot(vx[i], vy[i]) * 0.0006
+        let top = std.f32.max(cy - 10.0, y0.to_f32()).to_u64()
+        let bot = std.f32.clamp(cy + 11.0, 0.0, (y0 + rows).to_f32()).to_u64()
+        // A drop is at most 21 texels wide: three vectors cover it, and lanes outside it add zero.
+        let left = std.f32.clamp(cx - 10.0, 0.0, (FW - 24).to_f32()).to_u64()
+        if top < bot {
+            for j in top..bot {
+                let dy = j.to_f32() - cy
+                let r = (j - y0) * FW + left
+                for b in 0..3 {
+                    let dx = steps + v8((left + b * 8).to_f32()) - v8(cx)
+                    let u = pos8(v8(1.0) - (dx * dx + v8(dy * dy)) * v8(0.01))
+                    let at = r + b * 8
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at) + u * u, mut out, at)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(spd, at) + u * u * v8(sp), mut spd, at)
+                }
+            }
+        }
+    }
+}
+
+@inline
+fn hold(v: i64, top: i64) -> u64 { (if v < 0 { 0 } else if v > top { top } else { v }).to_u64() }
+
+/// One blurred texel, for the few where samples may pass the left or right border.
+@inline
+fn soft(src: [f32], row: u64, col: u64, step: u64) -> f32 {
+    let far = step * 3
+    let i = row * FW + col
+    if col >= far && col + far < FW {
+        return src[i] * 0.3125 + (src[i - step] + src[i + step]) * 0.234375 + (src[i - step * 2] + src[i + step * 2]) * 0.09375 + (src[i - far] + src[i + far]) * 0.015625
+    }
+    let sum = src[i] * 0.3125
+    for n in 1..4 {
+        let o = (n * step).to_i64()
+        let w: f32 = if n == 1 { 0.234375 } else if n == 2 { 0.09375 } else { 0.015625 }
+        sum += (src[row * FW + hold(col.to_i64() - o, 959)] + src[row * FW + hold(col.to_i64() + o, 959)]) * w
+    }
+    sum
+}
+
+/// Binomial blur of the whole field `src`, `step` texels apart, along y when `down` is 1, else x.
+/// Samples past the border repeat the border, so the tank has no visible edge.
+@export("tank_blur")
+pub fn blur(src: [f32], y0: u64, step: u64, down: u64, mut out: [f32]) {
+    for r in 0..out.len() / FW {
+        let row = y0 + r
+        let from = if down == 1 { 0 } else { step * 3 }
+        let blocks = (FW - from * 2) / 8
+        // Where the six samples sit relative to this row: whole rows away, or texels along it.
+        let i = row * FW + from
+        let y = row.to_i64()
+        let s = step.to_i64()
+        let a1 = if down == 1 { hold(y - s, 539) * FW } else { i - step }
+        let b1 = if down == 1 { hold(y + s, 539) * FW } else { i + step }
+        let a2 = if down == 1 { hold(y - s * 2, 539) * FW } else { i - step * 2 }
+        let b2 = if down == 1 { hold(y + s * 2, 539) * FW } else { i + step * 2 }
+        let a3 = if down == 1 { hold(y - s * 3, 539) * FW } else { i - step * 3 }
+        let b3 = if down == 1 { hold(y + s * 3, 539) * FW } else { i + step * 3 }
+        for b in 0..blocks {
+            let k = b * 8
+            let one = std.simd.f32x8.load_slice(src, a1 + k) + std.simd.f32x8.load_slice(src, b1 + k)
+            let two = std.simd.f32x8.load_slice(src, a2 + k) + std.simd.f32x8.load_slice(src, b2 + k)
+            let three = std.simd.f32x8.load_slice(src, a3 + k) + std.simd.f32x8.load_slice(src, b3 + k)
+            let v = std.simd.f32x8.load_slice(src, i + k) * v8(0.3125) + one * v8(0.234375) + two * v8(0.09375) + three * v8(0.015625)
+            std.simd.f32x8.store_slice(v, mut out, r * FW + from + k)
+        }
+        for c in 0..from { out[r * FW + c] = soft(src, row, c, step) }
+        for c in from + blocks * 8..FW { out[r * FW + c] = soft(src, row, c, step) }
+    }
+}
+
+/// Stain the letters where blood touches them, run it along gravity, and let it dry slowly. One call per frame.
+@export("tank_stain")
+pub fn stain(mut st: [f32], sdf: [f32], field: [f32], gx: f32, gy: f32) {
+    let tall = std.f32.abs(gy) >= std.f32.abs(gx)
+    let flip = if tall { gy < 0.0 } else { gx < 0.0 }
+    let j = SH - 5
+    while j > 3 {
+        for i in 4..SW - 4 {
+            let k = j * SW + i
+            let d = sdf[k]
+            if d < 3.0 {
+                let wet: f32 = 0.0
+                if d > -5.0 {
+                    let f = j * 2 * FW + i * 2
+                    let a = std.f32.max(field[f - 7], field[f + 7])
+                    let b = std.f32.max(field[f - 7 * FW], field[f + 7 * FW])
+                    if std.f32.max(a, b) > EDGE { wet = 1.0 }
+                }
+                // Each column drips at its own rate, so stains end in fingers rather than a line. Sideways runs stay
+                // even, since crossing fingers would weave a grid.
+                let c = i.to_f32()
+                let slow = if tall { 0.5 + 0.28 * std.f32.sin(c * 0.61) + 0.22 * std.f32.sin(c * 1.37 + 2.0) } else { 0.9 }
+                let near = std.f32.max(std.f32.max(st[k - 1], st[k + 1]), std.f32.max(st[k - SW], st[k + SW])) - 0.15
+                let from = if tall { if flip { st[k + SW] } else { st[k - SW] } } else { if flip { st[k + 1] } else { st[k - 1] } }
+                let run = std.f32.max(from - 0.004 - slow * slow * 0.06, near)
+                st[k] = std.f32.max(std.f32.min(std.f32.max(wet, run), st[k] + 0.12), st[k] * 0.9965)
+            }
+        }
+        j -= 1
+    }
+}
+
+@inline(always)
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Filmic curve and gamma in one step, to 0..255.
+@inline(always)
+fn tone(v: f32) -> f32 {
+    let x = std.f32.max(v, 0.0)
+    let m = (x * (x * 2.51 + 0.03)) / (x * (x * 2.43 + 0.59) + 0.14)
+    std.f32.sqrt(std.f32.clamp(m, 0.0, 1.0)) * 255.0
+}
+
+/// Work out once what never changes, for full-resolution rows `y0..`:
+/// distance to the letters, their contact shadow, their lighting and their wet shine.
+@export("tank_backdrop")
+pub fn backdrop(sdf: [f32], y0: u64, mut d: [f32], mut shade: [f32], mut lit: [f32], mut shine: [f32]) {
+    for k in 0..d.len() {
+        let x = (k % 1920).to_f32() + 0.5
+        let y = (y0 + k / 1920).to_f32() + 0.5
+        let e = dist(sdf, x, y)
+        let gx = dist(sdf, x + 2.0, y) - dist(sdf, x - 2.0, y)
+        let gy = dist(sdf, x, y + 2.0) - dist(sdf, x, y - 2.0)
+        let bev = std.f32.clamp(1.0 + e / 14.0, 0.0, 1.0)
+        d[k] = e
+        // Soft enough for one sample per pixel pair: column m holds pixel 2m.
+        shade[k] = 1.0 - 0.6 * std.f32.exp(-std.f32.max(dist(sdf, (k % 1920).to_f32() * 2.0 + 1.0, y), 0.0) * 0.05)
+        lit[k] = 0.62 - (gx * 0.35 + gy * 0.65) * 0.1875 * bev
+        shine[k] = std.f32.max(0.0, -gy * 0.25) * bev * 0.35
+    }
+}
+
+@inline(always)
+fn mix8(a: simd<f32, 8>, b: simd<f32, 8>, t: f32) -> simd<f32, 8> { a + (b - a) * v8(t) }
+
+@inline(always)
+fn unit8(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.clamp(a, 0.0, 1.0) }
+
+@inline(always)
+fn pos8(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(a, v8(0.0)) }
+
+@inline(always)
+fn step8(lo: f32, hi: f32, x: simd<f32, 8>) -> simd<f32, 8> {
+    let t = unit8((x - v8(lo)) * v8(1.0 / (hi - lo)))
+    t * t * (v8(3.0) - v8(2.0) * t)
+}
+
+@inline(always)
+fn tone8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let x = pos8(v)
+    let m = (x * (x * v8(2.51) + v8(0.03))) / (x * (x * v8(2.43) + v8(0.59)) + v8(0.14))
+    std.simd.f32x8.to_u32(std.simd.f32x8.sqrt(unit8(m)) * v8(255.0))
+}
+
+/// Eight texels of field row `j` starting at column `m + o - 2`, held at the borders.
+@inline(always)
+fn row8(f: [f32], j: u64, m: u64, o: u64) -> simd<f32, 8> {
+    let c = if m + o < 2 { 0 } else { m + o - 2 }
+    std.simd.f32x8.load_slice(f, j * FW + (if c > FW - 8 { FW - 8 } else { c }))
+}
+
+/// Value and slope of a field at eight full-resolution pixels.
+struct Tap {
+    v: simd<f32, 8>
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+}
+
+/// `odd` picks pixels 2m+1 (texels m, m+1) over 2m (texels m-1, m).
+@inline(always)
+fn tap(f: [f32], j: u64, m: u64, odd: u64, ty: f32) -> Tap {
+    let tx: f32 = if odd == 1 { 0.25 } else { 0.75 }
+    let a = odd + 1
+    let l0 = row8(f, j, m, a)
+    let l1 = row8(f, j, m, a + 1)
+    let h0 = row8(f, j + 1, m, a)
+    let h1 = row8(f, j + 1, m, a + 1)
+    let mid = mix8(l0, l1, tx)
+    let nxt = mix8(h0, h1, tx)
+    let up = mix8(row8(f, j - 1, m, a), row8(f, j - 1, m, a + 1), tx)
+    let dn = mix8(row8(f, j + 2, m, a), row8(f, j + 2, m, a + 1), tx)
+    let w0 = mix8(l1 - row8(f, j, m, a - 1), row8(f, j, m, a + 2) - l0, tx)
+    let w1 = mix8(h1 - row8(f, j + 1, m, a - 1), row8(f, j + 1, m, a + 2) - h0, tx)
+    Tap { v: mix8(mid, nxt, ty), x: mix8(w0, w1, ty), y: mix8(nxt - up, dn - mid, ty) }
+}
+
+/// Light eight pixels of room and blood. `sh` is the room's contact shadow, `sp` the splatted speed.
+@inline(always)
+fn light(f: Tap, g: Tap, sp: simd<f32, 8>, sh: simd<f32, 8>, nx: simd<f32, 8>, ny: f32, beat: f32) -> simd<u32, 8> {
+    let one = v8(1.0)
+    let nx2 = nx * nx
+    let vig = one - (nx2 + v8(ny * ny)) * v8(1.5)
+    // Room: near black, lit from above, breathing with the heart.
+    let glow = pos8(one - nx2 * v8(3.0) - v8((ny + 0.1) * (ny + 0.1) * 5.0))
+    let cr = (v8(0.010) + glow * v8(0.022 + beat * 0.055)) * sh
+    let cg = (v8(0.007) + glow * v8(0.006)) * sh
+    let cb = (v8(0.009) + glow * v8(0.009)) * sh
+    let cov = step8(EDGE - 0.10, EDGE + 0.10, f.v)
+    if std.simd.f32x8.reduce_max(cov) > 0.0 {
+        let thin = one - unit8((f.v - v8(EDGE)) * v8(0.24))
+        let hollow = one - unit8(g.v * v8(0.17) - v8(0.12))
+        // The wide field gives the pool its rounded bulk, the sharp one its wet lip.
+        let lip = v8(0.03) + v8(0.90) * thin
+        let sx = g.x * v8(-5.5) - f.x * lip
+        let sy = g.y * v8(-5.5) - f.y * lip
+        let inv = one / std.simd.f32x8.sqrt(sx * sx + sy * sy + one)
+        let ux = sx * inv
+        let uy = sy * inv
+        let fast = std.simd.f32x8.min(sp / std.simd.f32x8.max(f.v, v8(0.5)), one)
+        let dif = pos8(ux * v8(-0.30) + uy * v8(-0.80) + inv * v8(0.52))
+        let h1 = pos8(ux * v8(-0.25) + uy * v8(-0.52) + inv * v8(0.817))
+        let h2 = pos8(ux * v8(0.62) + uy * v8(-0.20) + inv * v8(0.759))
+        let p2 = h1 * h1
+        let p4 = p2 * p2
+        let p8 = p4 * p4
+        let p16 = p8 * p8
+        let p32 = p16 * p16
+        let q2 = h2 * h2
+        let q4 = q2 * q2
+        let q8 = q4 * q4
+        // A strip light overhead, seen only where the surface tips up toward it.
+        let strip = step8(0.58, 0.70, v8(0.0) - uy) * (one - step8(0.72, 0.86, v8(0.0) - uy))
+        // Highlights fade at the very edge of the screen, where the slope has nothing to lean on.
+        let rim = unit8((v8(0.5) - std.simd.f32x8.abs(nx)) * v8(48.0)) * v8(std.f32.clamp((0.5 - std.f32.abs(ny)) * 27.0, 0.0, 1.0))
+        let spec = rim * (p32 * p32 * p8 * v8(1.1) + strip * v8(0.24) + q8 * q8 * v8(0.05))
+        let fres = (one - inv) * (one - inv)
+        let lo = v8(1.0 - std.f32.max(0.0, ny) * 0.8)
+        let br = v8(0.042 + beat * 0.025) + dif * v8(0.150) + hollow * v8(0.120) + fast * v8(0.150) + glow * v8(beat * 0.130)
+        let bg = v8(0.0006) + fast * v8(0.006) + hollow * v8(0.002)
+        let bb = v8(0.0018) + fast * v8(0.007) + hollow * v8(0.003)
+        cr = cr + (br * lo + spec + fres * v8(0.10) - cr) * cov
+        cg = cg + (bg * lo + spec * v8(0.86) + fres * v8(0.008) - cg) * cov
+        cb = cb + (bb * lo + spec * v8(0.84) + fres * v8(0.012) - cb) * cov
+    }
+    tone8(cr * vig) | (tone8(cg * vig) << 8) | (tone8(cb * vig) << 16) | std.simd.u32x8.splat(0xFF000000)
+}
+
+/// Light full-resolution rows from the sharp field `f` and its wide blur `g`.
+/// Rows start at `y0`; pixels are R8G8B8A8. `d`..`shine` are the same rows of the backdrop.
+@export("tank_paint")
+pub fn paint(f: [f32], g: [f32], spd: [f32], st: [f32], d: [f32], shade: [f32], lit: [f32], shine: [f32], y0: u64, beat: f32, mut out: [u32]) {
+    let evens = std.simd.f32x8.from_array([0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0])
+    for r in 0..out.len() / 1920 {
+        let py = y0 + r
+        let fy = std.f32.clamp(py.to_f32() * 0.5 - 0.25, 1.0, 536.9)
+        let j = fy.to_u64()
+        let ty = fy - j.to_f32()
+        let ny = py.to_f32() / 1080.0 - 0.5
+        for block in 0..120 {
+            let m = block * 8
+            let at = r * 1920 + block * 16
+            let sp = std.simd.f32x8.load_slice(spd, j * FW + m)
+            let sh = std.simd.f32x8.load_slice(shade, r * 1920 + m)
+            let x = (evens + v8((block * 16).to_f32())) * v8(1.0 / 1920.0) - v8(0.5)
+            let a = std.simd.u32x8.to_array(light(tap(f, j, m, 0, ty), tap(g, j, m, 0, ty), sp, sh, x, ny, beat))
+            let b = std.simd.u32x8.to_array(light(tap(f, j, m, 1, ty), tap(g, j, m, 1, ty), sp, sh, x + v8(1.0 / 1920.0), ny, beat))
+            for n in 0..8 {
+                out[at + n * 2] = a[n]
+                out[at + n * 2 + 1] = b[n]
+            }
+        }
+        // Letters: bone, stained where the blood has been.
+        for px in 256..1664 {
+            let k = r * 1920 + px
+            if d[k] < 0.5 {
+                let cov = std.f32.min(0.5 - d[k], 1.0)
+                let s = std.f32.clamp(dist(st, px.to_f32() + 0.5, py.to_f32() + 0.5) * 1.5 - 0.2, 0.0, 1.0)
+                let nx = px.to_f32() / 1920.0 - 0.5
+                let vig = 1.0 - (nx * nx + ny * ny) * 1.5
+                let c = out[k]
+                let w = shine[k] * s
+                let cr = mix((c & 255).to_f32(), tone((mix(0.86, 0.30, s) * lit[k] + w) * vig), cov).to_u32()
+                let cg = mix(((c >> 8) & 255).to_f32(), tone((mix(0.80, 0.006, s) * lit[k] + w) * vig), cov).to_u32()
+                let cb = mix(((c >> 16) & 255).to_f32(), tone((mix(0.70, 0.010, s) * lit[k] + w) * vig), cov).to_u32()
+                out[k] = cr | (cg << 8) | (cb << 16) | 0xFF000000
+            }
+        }
+    }
+}

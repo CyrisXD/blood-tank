@@ -1,0 +1,327 @@
+/// Blood's mascot: modelled as a distance field, baked once to a texture, then dropped in the tank to live there.
+namespace tank
+
+/// Baked texture: 400x460 texels of 8 floats (red, green, blue, normal x, normal y, glow, shade, coverage).
+const TW: u64 = 400
+const TH: u64 = 460
+/// Texels and screen pixels per model unit. The body is a ball of radius 1.
+const TEXEL: f32 = 141.0
+const SIZE: f32 = 99.0
+/// He touches letters and walls at his feet; blood presses closer, up to his belly.
+const REACH: f32 = 116.0
+const BELLY: f32 = 90.0
+
+/// Where he is and how he moves. `ang` is his lean in radians, clockwise.
+@repr(C)
+@derive(Copy)
+pub struct Mascot {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub ang: f32
+    pub spin: f32
+}
+
+@inline
+fn hyp3(x: f32, y: f32, z: f32) -> f32 { std.f32.sqrt(x * x + y * y + z * z) }
+
+@inline
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - std.f32.abs(a - b), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+/// A stick from a to b whose radius runs from `ra` to `rb`.
+fn limb(x: f32, y: f32, z: f32, ax: f32, ay: f32, bx: f32, by: f32, ra: f32, rb: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let t = std.f32.clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+    hyp3(x - ax - dx * t, y - ay - dy * t, z) - (ra + (rb - ra) * t)
+}
+
+fn hash(x: f32, y: f32, z: f32) -> f32 {
+    let v = std.f32.sin(x * 127.1 + y * 311.7 + z * 74.7) * 437.585
+    v - std.f32.floor(v)
+}
+
+/// Smooth value noise, 0..1.
+fn noise(x: f32, y: f32, z: f32) -> f32 {
+    let i = std.f32.floor(x)
+    let j = std.f32.floor(y)
+    let k = std.f32.floor(z)
+    let u = x - i
+    let v = y - j
+    let w = z - k
+    let a = mix(mix(hash(i, j, k), hash(i + 1.0, j, k), u), mix(hash(i, j + 1.0, k), hash(i + 1.0, j + 1.0, k), u), v)
+    let b = mix(mix(hash(i, j, k + 1.0), hash(i + 1.0, j, k + 1.0), u), mix(hash(i, j + 1.0, k + 1.0), hash(i + 1.0, j + 1.0, k + 1.0), u), v)
+    mix(a, b, w)
+}
+
+fn skin(x: f32, y: f32, z: f32) -> f32 {
+    let wide = 1.0 + 0.05 * y
+    let ball = hyp3(x / wide, y * 0.99, z) - 1.0
+    let ax = std.f32.abs(x)
+    let arm = limb(ax, y, z, 0.98, 0.02, 1.13, 0.46, 0.13, 0.15)
+    let leg = limb(ax, y, z, 0.44, 0.80, 0.44, 1.04, 0.19, 0.17)
+    smin(smin(ball, arm, 0.10), std.f32.max(leg, y - 1.17), 0.12)
+}
+
+fn cap(x: f32, y: f32, z: f32) -> f32 {
+    let a = limb(x, y, z, 0.16, -0.98, 0.27, -1.36, 0.45, 0.25)
+    let b = limb(x, y, z, 0.27, -1.36, 0.52, -1.46, 0.25, 0.16)
+    let c = limb(x, y, z, 0.52, -1.46, 0.67, -1.16, 0.16, 0.09)
+    smin(smin(a, b, 0.30), c, 0.08)
+}
+
+/// The hat's white trim and its bobble, with a coat of fur.
+fn fur(x: f32, y: f32, z: f32) -> f32 {
+    let u = (x - 0.16) * 0.985 + (y + 0.97) * 0.174
+    let v = (y + 0.97) * 0.985 - (x - 0.16) * 0.174
+    let ring = std.f32.hypot(std.f32.hypot(u, z) - 0.45, v) - 0.115
+    let bob = hyp3(x - 0.72, y + 1.05, z - 0.05) - 0.17
+    let d = std.f32.min(ring, bob)
+    if d > 0.15 { return d - 0.04 }
+    d - 0.035 * noise(x * 30.0, y * 30.0, z * 30.0) - 0.035 * noise(x * 75.0, y * 75.0, z * 75.0)
+}
+
+fn whole(x: f32, y: f32, z: f32) -> f32 { min3(skin(x, y, z), cap(x, y, z), fur(x, y, z)) }
+
+/// Sculpt texture rows `y0..` by marching a ray through each of four samples per texel.
+@export("tank_mascot_bake")
+pub fn mascot_bake(y0: u64, mut out: [f32]) {
+    for k in 0..out.len() / 8 {
+        let sum = v8(0.0)
+        for s in 0..4 {
+            let x = ((k % TW).to_f32() + (s % 2).to_f32() * 0.5 + 0.25 - 200.0) / TEXEL
+            let y = ((y0 + k / TW).to_f32() + (s / 2).to_f32() * 0.5 + 0.25) / TEXEL - 1.86
+            let z: f32 = 1.3
+            let d: f32 = 1.0
+            let n: u64 = 0
+            while n < 70 && d > 0.002 && z > -0.6 {
+                d = whole(x, y, z)
+                z -= d * 0.75
+                n += 1
+            }
+            if d < 0.02 {
+                let f = fur(x, y, z)
+                let c = cap(x, y, z)
+                let b = skin(x, y, z)
+                // Fur scatters light, so it is lit by its overall shape rather than by every hair.
+                let e: f32 = if f < b && f < c { 0.06 } else { 0.006 }
+                let nx = whole(x + e, y, z) - whole(x - e, y, z)
+                let ny = whole(x, y + e, z) - whole(x, y - e, z)
+                let nz = whole(x, y, z + e) - whole(x, y, z - e)
+                let l = hyp3(nx, ny, nz) + 0.00001
+                nx = nx / l
+                ny = ny / l
+                nz = nz / l
+                let shade = 0.35 + 0.65 * std.f32.clamp(whole(x + nx * 0.16, y + ny * 0.16, z + nz * 0.16) / 0.16, 0.0, 1.0)
+                let grain = 0.88 + 0.24 * noise(x * 60.0, y * 60.0, z * 60.0)
+                let red: f32 = 0.50 * grain
+                let green: f32 = 0.022
+                let blue: f32 = 0.020
+                let glow: f32 = 0.0
+                if f < b && f < c {
+                    // White once. Blood has soaked in, in patches.
+                    let soak = std.f32.clamp(noise(x * 7.0 + 3.0, y * 7.0, z * 7.0) * 5.0 - 2.5, 0.0, 0.94)
+                    let hair = 0.55 + 0.60 * noise(x * 75.0, y * 75.0, z * 75.0)
+                    red = mix(0.62, 0.13, soak) * hair
+                    green = mix(0.56, 0.008, soak) * hair
+                    blue = mix(0.52, 0.008, soak) * hair
+                } else if c < b {
+                    red = 0.34 * grain
+                    green = 0.010
+                    blue = 0.012
+                } else {
+                    let eye = std.f32.hypot((std.f32.abs(x) - 0.47) / 0.092, (y + 0.40) / 0.100)
+                    glow = std.f32.clamp((1.0 - eye) * 9.0, 0.0, 1.0)
+                    let mouth = std.f32.max(std.f32.abs(x) - 0.17, std.f32.abs(y + 0.24 + x * x * 0.5) - 0.018)
+                    let scar = std.f32.abs(y - 0.12 + (x - 0.62) * 0.55 + 0.02 * std.f32.sin(x * 31.0)) + std.f32.max(std.f32.abs(x - 0.62) - 0.2, 0.0)
+                    let ink = std.f32.clamp(std.f32.max(-mouth * 90.0 + 0.5, 0.75 - scar * 45.0), 0.0, 1.0)
+                    red = mix(red, 0.03, ink)
+                    green = mix(green, 0.004, ink)
+                    blue = mix(blue, 0.004, ink)
+                }
+                sum = sum + std.simd.f32x8.from_array([red, green, blue, nx, ny, glow, shade, 1.0]) * v8(0.25)
+            }
+        }
+        std.simd.f32x8.store_slice(sum, mut out, k * 8)
+    }
+}
+
+/// Move him by one step: he falls, floats, drifts with the blood, bumps into letters and walls, and rights himself.
+@export("tank_mascot_step")
+pub fn mascot_step(mut m: Mascot, sdf: [f32], x: [f32], y: [f32], vx: [f32], vy: [f32], cells: [u32], inp: Input) {
+    let dt = inp.dt
+    // Blood pressed against him says how deep he sits and which way the current runs.
+    let near: f32 = 0.0
+    let cu: f32 = 0.0
+    let cv: f32 = 0.0
+    let ring = BELLY + 26.0
+    let c0 = cell_of(m.x - ring, COLS)
+    let c1 = cell_of(m.x + ring, COLS)
+    for row in cell_of(m.y - ring, ROWS)..cell_of(m.y + ring, ROWS) + 1 {
+        for i in cells[row * COLS + c0].to_u64()..cells[row * COLS + c1 + 1].to_u64() {
+            if std.f32.hypot(x[i] - m.x, y[i] - m.y) < ring {
+                near += 1.0
+                cu += vx[i]
+                cv += vy[i]
+            }
+        }
+    }
+    let deep = std.f32.min(near / 230.0, 1.0)
+    let ax = inp.gx * (1.0 - deep * 1.9)
+    let ay = inp.gy * (1.0 - deep * 1.9)
+    if near > 0.0 {
+        let drag = deep * 5.0
+        ax += (cu / near - m.vx) * drag
+        ay += (cv / near - m.vy) * drag
+    }
+    let dx = 960.0 - m.x
+    let dy = 540.0 - m.y
+    let r = std.f32.hypot(dx, dy) + 1.0
+    ax += dx / r * 1800.0 * inp.pull
+    ay += dy / r * 1800.0 * inp.pull
+    if inp.shock > 0.0 {
+        m.vx -= dx / r * 900.0
+        m.vy -= dy / r * 900.0
+        m.spin += (if dx > 0.0 { -9.0 } else { 9.0 })
+    }
+    if inp.touch_on > 0.0 && std.f32.hypot(m.x - inp.touch_x, m.y - inp.touch_y) < 170.0 {
+        m.vx += (inp.touch_vx - m.vx) * 0.12
+        m.vy += (inp.touch_vy - m.vy) * 0.12
+    }
+    m.vx = std.f32.clamp(m.vx + ax * dt, -1800.0, 1800.0) * 0.999
+    m.vy = std.f32.clamp(m.vy + ay * dt, -1800.0, 1800.0) * 0.999
+    m.x += m.vx * dt
+    m.y += m.vy * dt
+    for _ in 0..3 {
+        let d = dist(sdf, m.x, m.y)
+        if d < REACH && m.y > 0.0 {
+            let nx = dist(sdf, m.x + 4.0, m.y) - dist(sdf, m.x - 4.0, m.y)
+            let ny = dist(sdf, m.x, m.y + 4.0) - dist(sdf, m.x, m.y - 4.0)
+            let l = std.f32.hypot(nx, ny) + 0.0001
+            bump(mut m, nx / l, ny / l, REACH - d)
+        }
+    }
+    if m.x < REACH { bump(mut m, 1.0, 0.0, REACH - m.x) }
+    if m.x > W - REACH { bump(mut m, -1.0, 0.0, m.x - W + REACH) }
+    if m.y > H - REACH { bump(mut m, 0.0, -1.0, m.y - H + REACH) }
+    // He arrives from above the screen, so the ceiling only stops him on the way up.
+    if m.y < REACH && m.vy <= 0.0 { bump(mut m, 0.0, 1.0, std.f32.min(REACH - m.y, 12.0)) }
+    // Feet toward the pull of gravity, like a buoy with a heavy base.
+    let g = std.f32.hypot(inp.gx, inp.gy)
+    let turn = std.f32.atan2(-inp.gx, inp.gy) - m.ang
+    while turn > 3.14159 { turn -= 6.28318 }
+    while turn < -3.14159 { turn += 6.28318 }
+    let firm = std.f32.min(g / 2400.0, 1.0)
+    m.spin += (turn * 70.0 * firm - m.spin * (1.0 + 7.0 * firm)) * dt
+    m.spin = std.f32.clamp(m.spin, -14.0, 14.0)
+    m.ang += m.spin * dt
+    if m.ang > 6.28318 { m.ang -= 6.28318 }
+    if m.ang < -6.28318 { m.ang += 6.28318 }
+}
+
+/// Push him `depth` out along (nx, ny), with a small bounce, some grip, and a stumble from the grip.
+fn bump(mut m: Mascot, nx: f32, ny: f32, depth: f32) {
+    m.x += nx * depth
+    m.y += ny * depth
+    let vn = m.vx * nx + m.vy * ny
+    if vn < 0.0 {
+        let back = if vn < -120.0 { 1.35 } else { 1.0 }
+        m.vx -= nx * vn * back
+        m.vy -= ny * vn * back
+        let slip = m.vy * nx - m.vx * ny
+        m.vx += ny * slip * 0.02
+        m.vy -= nx * slip * 0.02
+        m.spin += slip * 0.0006
+    }
+}
+
+/// Draw him over full-resolution rows `y0..`, lit like the letters, eyes burning with the heartbeat.
+@export("tank_mascot_paint")
+pub fn mascot_paint(tex: [f32], m: Mascot, y0: u64, beat: f32, time: f32, mut out: [u32]) {
+    let s = std.f32.sin(m.ang)
+    let c = std.f32.cos(m.ang)
+    let left = std.f32.clamp(m.x - 200.0, 0.0, 1920.0).to_u64()
+    let right = std.f32.clamp(m.x + 200.0, 0.0, 1920.0).to_u64()
+    let wink = time * 0.23 - std.f32.floor(time * 0.23)
+    let open: f32 = if wink < 0.025 { 0.06 } else { 1.0 }
+    let fire = (0.75 + beat * 0.6) * open
+    for r in 0..out.len() / 1920 {
+        let dy = (y0 + r).to_f32() + 0.5 - m.y
+        if std.f32.abs(dy) < 200.0 {
+            for px in left..right {
+                let dx = px.to_f32() + 0.5 - m.x
+                // Into his own frame, upright.
+                let u = (dx * c + dy * s) / SIZE
+                let v = (dy * c - dx * s) / SIZE
+                let k = r * 1920 + px
+                let was = out[k]
+                let red = (was & 255).to_f32()
+                let green = ((was >> 8) & 255).to_f32()
+                let blue = ((was >> 16) & 255).to_f32()
+                // A soft shadow lifts him off the letters and the blood behind.
+                let dark = 1.0 - 0.55 * std.f32.clamp((1.5 - std.f32.hypot(u, v)) * 2.2, 0.0, 1.0)
+                red = red * dark
+                green = green * dark
+                blue = blue * dark
+                let tx = u * TEXEL + 199.5
+                let ty = (v + 1.86) * TEXEL - 0.5
+                if tx > 0.0 && ty > 0.0 && tx < 398.0 && ty < 458.0 {
+                    let i = tx.to_u64()
+                    let j = ty.to_u64()
+                    let at = (j * TW + i) * 8
+                    let fx = tx - i.to_f32()
+                    let top = mix8(std.simd.f32x8.load_slice(tex, at), std.simd.f32x8.load_slice(tex, at + 8), fx)
+                    let bot = mix8(std.simd.f32x8.load_slice(tex, at + TW * 8), std.simd.f32x8.load_slice(tex, at + TW * 8 + 8), fx)
+                    let t = std.simd.f32x8.to_array(mix8(top, bot, ty - j.to_f32()))
+                    let cover = t[7]
+                    if cover > 0.004 {
+                        let inv = 1.0 / cover
+                        let nx = (t[3] * c - t[4] * s) * inv
+                        let ny = (t[4] * c + t[3] * s) * inv
+                        let nz = std.f32.sqrt(std.f32.max(1.0 - nx * nx - ny * ny, 0.0))
+                        let key = std.f32.max(nx * -0.35 - ny * 0.72 + nz * 0.60, 0.0)
+                        let edge = 1.0 - nz
+                        let rim = edge * edge * edge * (0.55 + 0.45 * std.f32.abs(nx))
+                        let h = std.f32.max(nx * -0.19 - ny * 0.40 + nz * 0.897, 0.0)
+                        let h4 = h * h * h * h
+                        let h16 = h4 * h4 * h4 * h4
+                        let lamp = (0.05 + key * key * 0.62) * t[6] * inv
+                        let hot = t[5] * inv * fire
+                        let shine = h16 * h4 * 0.05
+                        let a = 1.0 - cover
+                        red = red * a + tone(t[0] * inv * lamp + rim * 0.22 + shine + hot * 1.6) * cover
+                        green = green * a + tone(t[1] * inv * lamp + rim * 0.012 + shine * 0.8 + hot * 0.34) * cover
+                        blue = blue * a + tone(t[2] * inv * lamp + rim * 0.012 + shine * 0.8 + hot * 0.36) * cover
+                    }
+                }
+                // Light spilling from the eyes.
+                let ex = std.f32.abs(u) - 0.47
+                let e2 = ex * ex + (v + 0.40) * (v + 0.40)
+                if e2 < 0.30 {
+                    let q = 1.0 - e2 / 0.30
+                    let spill = q * q * q * (0.35 + 0.65 * std.f32.exp(-e2 * 38.0)) * fire
+                    red += spill * 120.0
+                    green += spill * 5.0
+                    blue += spill * 6.0
+                }
+                out[k] = std.f32.min(red, 255.0).to_u32() | (std.f32.min(green, 255.0).to_u32() << 8) | (std.f32.min(blue, 255.0).to_u32() << 16) | 0xFF000000
+            }
+        }
+    }
+}
+
+test "he lands on the word and stays there" {
+    let sdf = Vec.filled<f32>(SW * SH, 0.0)
+    init(mut sdf)
+    let none = Vec.filled<f32>(8, 0.0)
+    let cells = Vec.filled<u32>(COLS * ROWS + 1, 0)
+    let m = Mascot { x: 1080.0, y: -200.0, vx: 0.0, vy: 0.0, ang: 0.0, spin: 0.0 }
+    let inp = Input { gx: 0.0, gy: 2400.0, touch_x: 0.0, touch_y: 0.0, touch_vx: 0.0, touch_vy: 0.0, touch_on: 0.0, pull: 0.0, shock: 0.0, beat: 0.0, time: 0.0, dt: 1.0 / 120.0 }
+    for _ in 0..600 { mascot_step(mut m, sdf, none, none, none, none, cells, inp) }
+    assert m.y > 150.0 && m.y < 336.0
+    assert std.f32.abs(m.ang) < 0.1
+}

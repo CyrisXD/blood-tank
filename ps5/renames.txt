@@ -1,0 +1,12 @@
+__errno_location bt___errno_location
+getauxval bt_getauxval
+getpagesize bt_getpagesize
+dprintf bt_dprintf
+mmap bt_mmap
+madvise bt_madvise
+clock_gettime bt_clock_gettime
+syscall bt_syscall
+open bt_open
+fstat bt_fstat
+fcntl bt_fcntl
+sigprocmask bt_sigprocmask

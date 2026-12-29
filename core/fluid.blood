@@ -1,0 +1,299 @@
+/// Position-based fluid. Every parallel pass reads shared arrays and writes only its own range.
+namespace tank
+
+/// Rest density of the lattice the pour lays down (8 px spacing, 20 px kernel).
+const REST: f32 = 4.9
+/// The glass sits just off screen, so the blood runs past the edge of the TV.
+const WALL: f32 = 24.0
+/// (SPIKY / REST * (1 - 0.01 * INV_H))^2
+const SELF: f32 = 0.005851
+const INV_H: f32 = 0.05
+const SPIKY: f32 = 0.375
+
+@inline(always)
+fn v8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Lanes still inside the run when `left` particles remain. Arrays carry 8 spare slots, so loads never overrun.
+@inline(always)
+fn live(left: u64) -> simd<bool, 8> {
+    std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) < v8(left.to_f32())
+}
+
+@inline(always)
+fn pick(m: simd<bool, 8>, a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, v8(0.0)) }
+
+/// What the player is doing this frame.
+@repr(C)
+@derive(Copy)
+pub struct Input {
+    pub gx: f32
+    pub gy: f32
+    pub touch_x: f32
+    pub touch_y: f32
+    pub touch_vx: f32
+    pub touch_vy: f32
+    pub touch_on: f32
+    pub pull: f32
+    pub shock: f32
+    pub beat: f32
+    pub time: f32
+    pub dt: f32
+}
+
+/// Add up to a frame's worth of blood at the top of the tank. Returns the new particle count.
+@export("tank_pour")
+pub fn pour(mut x: [f32], mut y: [f32], mut vx: [f32], mut vy: [f32], n: u64, t: f32) -> u64 {
+    let k = n
+    let cx = 960.0 + std.f32.sin(t * 1.7) * 520.0
+    for row in 0..2 {
+        for i in 0..22 {
+            if k >= x.len() { return k }
+            let jitter = std.f32.sin(k.to_f32() * 12.9898) * 2.5
+            x[k] = cx + (i.to_f32() - 10.5) * 8.0 + jitter
+            y[k] = -18.0 + row.to_f32() * 8.0 + std.f32.sin(k.to_f32() * 78.233) * 3.5
+            vx[k] = std.f32.cos(t * 1.7) * 260.0
+            vy[k] = 960.0 + std.f32.sin(k.to_f32() * 37.719) * 40.0
+            // The holes in B, O, O and D are sealed, so each gets its own share and becomes a small tank.
+            if k % 16 == 0 {
+                let turn = k / 16
+                let slot = turn % 7
+                x[k] = (if slot == 6 { 382.0 } else if slot % 3 == 0 { 945.0 } else if slot % 3 == 1 { 1245.0 } else { 1530.0 }) + jitter * 9.0
+                y[k] = if slot < 6 { 540.0 } else if turn % 2 == 0 { 455.0 } else { 625.0 }
+                vx[k] = 0.0
+                vy[k] = 0.0
+            }
+            k += 1
+        }
+    }
+    k
+}
+
+/// Apply forces, predict positions, then counting-sort everything by cell.
+/// `s` is scratch for six arrays of `cap`; `cells` holds COLS*ROWS+1 starts.
+@export("tank_predict")
+pub fn predict(mut x: [f32], mut y: [f32], mut vx: [f32], mut vy: [f32], mut qx: [f32], mut qy: [f32], mut s: [f32], mut cells: [u32], n: u64, inp: Input) {
+    let dt = inp.dt
+    for i in 0..n {
+        let ax = inp.gx
+        let ay = inp.gy
+        if inp.touch_on > 0.0 {
+            let dx = x[i] - inp.touch_x
+            let dy = y[i] - inp.touch_y
+            let d2 = dx * dx + dy * dy
+            if d2 < 32400.0 {
+                let w = 1.0 - d2 / 32400.0
+                vx[i] += (inp.touch_vx - vx[i]) * w * 0.35
+                vy[i] += (inp.touch_vy - vy[i]) * w * 0.35
+            }
+        }
+        let cx = 960.0 - x[i]
+        let cy = 540.0 - y[i]
+        let r = std.f32.hypot(cx, cy) + 1.0
+        if inp.pull > 0.0 {
+            // Inward, plus a slow swirl; the heartbeat loosens the grip so the ball throbs.
+            let hold = 5200.0 * inp.pull * (1.0 - inp.beat * 0.55)
+            let spin = 1500.0 * inp.pull
+            ax += cx / r * hold + cy / r * spin - vx[i] * 1.5 * inp.pull
+            ay += cy / r * hold - cx / r * spin - vy[i] * 1.5 * inp.pull
+        }
+        if inp.shock > 0.0 {
+            let k = inp.shock * 1500.0 * std.f32.exp(-r * 0.0012)
+            vx[i] -= cx / r * k * 1.6
+            vy[i] -= cy / r * k
+        }
+        vx[i] = std.f32.clamp(vx[i] + ax * dt, -2600.0, 2600.0)
+        vy[i] = std.f32.clamp(vy[i] + ay * dt, -2600.0, 2600.0)
+        // Two particles pressed onto the same spot feel no push apart, so keep every one a hair off.
+        let jx = std.f32.sin(i.to_f32() * 12.9898) * 0.08
+        let jy = std.f32.cos(i.to_f32() * 78.233) * 0.08
+        qx[i] = std.f32.clamp(x[i] + vx[i] * dt + jx, -WALL, W + WALL)
+        qy[i] = std.f32.clamp(y[i] + vy[i] * dt + jy, -WALL, H + WALL)
+    }
+    let nc = COLS * ROWS
+    for c in 0..nc + 1 { cells[c] = 0 }
+    for i in 0..n {
+        cells[cell_of(qy[i], ROWS) * COLS + cell_of(qx[i], COLS) + 1] += 1
+    }
+    for c in 0..nc { cells[c + 1] += cells[c] }
+    let cap = s.len() / 6
+    for i in 0..n {
+        let c = cell_of(qy[i], ROWS) * COLS + cell_of(qx[i], COLS)
+        let d = cells[c].to_u64()
+        cells[c] += 1
+        s[d] = x[i]
+        s[cap + d] = y[i]
+        s[cap * 2 + d] = vx[i]
+        s[cap * 3 + d] = vy[i]
+        s[cap * 4 + d] = qx[i]
+        s[cap * 5 + d] = qy[i]
+    }
+    let c = nc
+    while c > 0 {
+        cells[c] = cells[c - 1]
+        c -= 1
+    }
+    cells[0] = 0
+    for i in 0..n {
+        x[i] = s[i]
+        y[i] = s[cap + i]
+        vx[i] = s[cap * 2 + i]
+        vy[i] = s[cap * 3 + i]
+        qx[i] = s[cap * 4 + i]
+        qy[i] = s[cap * 5 + i]
+    }
+}
+
+/// Pass 1: how compressed is each particle? `out` covers particles from `lo`.
+/// `squeeze` above 1 packs the blood tighter, which is how the zero-gravity ball fits on screen.
+@export("tank_lambda")
+pub fn lambda(qx: [f32], qy: [f32], cells: [u32], lo: u64, squeeze: f32, mut out: [f32]) {
+    for k in 0..out.len() {
+        let i = lo + k
+        let xi = qx[i]
+        let yi = qy[i]
+        let cx = cell_of(xi, COLS)
+        let cy = cell_of(yi, ROWS)
+        let x0 = if cx > 0 { cx - 1 } else { 0 }
+        let x1 = if cx + 1 < COLS { cx + 1 } else { cx }
+        let y0 = if cy > 0 { cy - 1 } else { 0 }
+        let y1 = if cy + 1 < ROWS { cy + 1 } else { cy }
+        let vxi = v8(xi)
+        let vyi = v8(yi)
+        let rho = v8(0.0)
+        let sx = v8(0.0)
+        let sy = v8(0.0)
+        let sq = v8(0.0)
+        for row in y0..y1 + 1 {
+            let j = cells[row * COLS + x0].to_u64()
+            let end = cells[row * COLS + x1 + 1].to_u64()
+            while j < end {
+                let dx = vxi - std.simd.f32x8.load_slice(qx, j)
+                let dy = vyi - std.simd.f32x8.load_slice(qy, j)
+                let d2 = dx * dx + dy * dy
+                let m = (d2 < v8(400.0)) & live(end - j)
+                let u = v8(1.0) - d2 * v8(0.0025)
+                rho = rho + pick(m, u * u * u)
+                let r = std.simd.f32x8.sqrt(d2 + v8(0.000001))
+                let v = v8(1.0) - r * v8(INV_H)
+                let g = pick(m, v8(SPIKY / REST) * v * v)
+                let gr = g / r
+                sx = sx + dx * gr
+                sy = sy + dy * gr
+                sq = sq + g * g
+                j += 8
+            }
+        }
+        let c = std.f32.max(std.simd.f32x8.reduce_add(rho) / (REST * squeeze) - 1.0, -0.015)
+        let gx = std.simd.f32x8.reduce_add(sx)
+        let gy = std.simd.f32x8.reduce_add(sy)
+        // The particle's own lane adds one constant gradient to `sq`; take it back out.
+        out[k] = -c / (std.simd.f32x8.reduce_add(sq) - SELF + gx * gx + gy * gy + 0.0012)
+    }
+}
+
+/// Pass 2: push neighbours apart until the fluid is incompressible, then keep it out of walls and letters.
+@export("tank_relax")
+pub fn relax(qx: [f32], qy: [f32], lam: [f32], sdf: [f32], cells: [u32], lo: u64, guest: Mascot, mut ox: [f32], mut oy: [f32]) {
+    for k in 0..ox.len() {
+        let i = lo + k
+        let xi = qx[i]
+        let yi = qy[i]
+        let cx = cell_of(xi, COLS)
+        let cy = cell_of(yi, ROWS)
+        let x0 = if cx > 0 { cx - 1 } else { 0 }
+        let x1 = if cx + 1 < COLS { cx + 1 } else { cx }
+        let y0 = if cy > 0 { cy - 1 } else { 0 }
+        let y1 = if cy + 1 < ROWS { cy + 1 } else { cy }
+        let vxi = v8(xi)
+        let vyi = v8(yi)
+        let vli = v8(lam[i])
+        let mx = v8(0.0)
+        let my = v8(0.0)
+        for row in y0..y1 + 1 {
+            let j = cells[row * COLS + x0].to_u64()
+            let end = cells[row * COLS + x1 + 1].to_u64()
+            while j < end {
+                let dx = vxi - std.simd.f32x8.load_slice(qx, j)
+                let dy = vyi - std.simd.f32x8.load_slice(qy, j)
+                let d2 = dx * dx + dy * dy
+                let m = (d2 < v8(400.0)) & live(end - j)
+                let r = std.simd.f32x8.sqrt(d2 + v8(0.000001))
+                let v = v8(1.0) - r * v8(INV_H)
+                let g = pick(m, (vli + std.simd.f32x8.load_slice(lam, j)) * v8(-SPIKY / REST) * v * v / r)
+                mx = mx + dx * g
+                my = my + dy * g
+                j += 8
+            }
+        }
+        let nx = xi + std.f32.clamp(std.simd.f32x8.reduce_add(mx), -6.0, 6.0)
+        let ny = yi + std.f32.clamp(std.simd.f32x8.reduce_add(my), -6.0, 6.0)
+        let away = std.f32.hypot(nx - guest.x, ny - guest.y) + 0.001
+        if away < BELLY {
+            nx = guest.x + (nx - guest.x) / away * BELLY
+            ny = guest.y + (ny - guest.y) / away * BELLY
+        }
+        let d = dist(sdf, nx, ny)
+        if d < 5.0 {
+            let gx = dist(sdf, nx + 3.0, ny) - dist(sdf, nx - 3.0, ny)
+            let gy = dist(sdf, nx, ny + 3.0) - dist(sdf, nx, ny - 3.0)
+            let gl = std.f32.hypot(gx, gy) + 0.0001
+            nx += gx / gl * (5.0 - d)
+            ny += gy / gl * (5.0 - d)
+        }
+        ox[k] = std.f32.clamp(nx, -WALL, W + WALL)
+        oy[k] = std.f32.clamp(ny, -WALL, H + WALL)
+    }
+}
+
+/// Turn the corrected positions into velocities. Returns mean speed, which drives the slosh sound.
+@export("tank_finish")
+pub fn finish(mut x: [f32], mut y: [f32], mut vx: [f32], mut vy: [f32], qx: [f32], qy: [f32], n: u64, dt: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..n {
+        vx[i] = (qx[i] - x[i]) / dt * 0.9995
+        vy[i] = (qy[i] - y[i]) / dt * 0.9995
+        x[i] = qx[i]
+        y[i] = qy[i]
+        sum += std.f32.abs(vx[i]) + std.f32.abs(vy[i])
+    }
+    sum / (n.to_f32() + 1.0)
+}
+
+/// Blood is thicker than water: blend each velocity toward its neighbours'.
+@export("tank_viscosity")
+pub fn viscosity(qx: [f32], qy: [f32], vx: [f32], vy: [f32], cells: [u32], lo: u64, mut ox: [f32], mut oy: [f32]) {
+    for k in 0..ox.len() {
+        let i = lo + k
+        let xi = qx[i]
+        let yi = qy[i]
+        let cx = cell_of(xi, COLS)
+        let cy = cell_of(yi, ROWS)
+        let x0 = if cx > 0 { cx - 1 } else { 0 }
+        let x1 = if cx + 1 < COLS { cx + 1 } else { cx }
+        let y0 = if cy > 0 { cy - 1 } else { 0 }
+        let y1 = if cy + 1 < ROWS { cy + 1 } else { cy }
+        let vxi = v8(xi)
+        let vyi = v8(yi)
+        let sx = v8(0.0)
+        let sy = v8(0.0)
+        let sw = v8(0.0)
+        for row in y0..y1 + 1 {
+            let j = cells[row * COLS + x0].to_u64()
+            let end = cells[row * COLS + x1 + 1].to_u64()
+            while j < end {
+                let dx = vxi - std.simd.f32x8.load_slice(qx, j)
+                let dy = vyi - std.simd.f32x8.load_slice(qy, j)
+                let d2 = dx * dx + dy * dy
+                let m = (d2 < v8(400.0)) & live(end - j)
+                let u = pick(m, v8(1.0) - d2 * v8(0.0025))
+                sx = sx + std.simd.f32x8.load_slice(vx, j) * u
+                sy = sy + std.simd.f32x8.load_slice(vy, j) * u
+                sw = sw + u
+                j += 8
+            }
+        }
+        let w = std.simd.f32x8.reduce_add(sw)
+        ox[k] = vx[i] + (std.simd.f32x8.reduce_add(sx) / w - vx[i]) * 0.12
+        oy[k] = vy[i] + (std.simd.f32x8.reduce_add(sy) / w - vy[i]) * 0.12
+    }
+}

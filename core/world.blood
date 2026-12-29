@@ -1,0 +1,81 @@
+/// The world: a 1920x1080 tank, solid BLOOD letters as a distance field, and the pour.
+namespace tank
+
+pub const W: f32 = 1920.0
+pub const H: f32 = 1080.0
+/// Smoothing radius and grid cell size, in pixels.
+pub const CELL: f32 = 20.0
+pub const COLS: u64 = 96
+pub const ROWS: u64 = 54
+/// Distance field resolution (4 px per cell).
+pub const SW: u64 = 480
+pub const SH: u64 = 270
+
+fn seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = std.f32.max(dx * dx + dy * dy, 0.0001)
+    let t = std.f32.clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0)
+    std.f32.hypot(px - ax - dx * t, py - ay - dy * t)
+}
+
+/// Right half of a stadium outline whose spine runs from `cy0` to `cy1` at `cx`.
+fn bowl(px: f32, py: f32, cx: f32, cy0: f32, cy1: f32, r: f32) -> f32 {
+    if px < cx { return 9999.0 }
+    std.f32.abs(seg(px, py, cx, cy0, cx, cy1) - r)
+}
+
+fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) }
+
+/// Signed distance to the word: negative inside the strokes.
+pub fn word(x: f32, y0: f32) -> f32 {
+    let y = y0 - 540.0
+    let b = std.f32.min(
+        min3(seg(x, y, 300.0, -170.0, 300.0, 170.0), seg(x, y, 300.0, -170.0, 390.0, -170.0), seg(x, y, 300.0, 0.0, 390.0, 0.0)),
+        min3(seg(x, y, 300.0, 170.0, 390.0, 170.0), bowl(x, y, 390.0, -85.0, -85.0, 85.0), bowl(x, y, 390.0, 85.0, 85.0, 85.0)),
+    )
+    let l = std.f32.min(seg(x, y, 590.0, -170.0, 590.0, 170.0), seg(x, y, 590.0, 170.0, 735.0, 170.0))
+    let o1 = std.f32.abs(seg(x, y, 945.0, -75.0, 945.0, 75.0) - 95.0)
+    let o2 = std.f32.abs(seg(x, y, 1245.0, -75.0, 1245.0, 75.0) - 95.0)
+    let d = std.f32.min(
+        min3(seg(x, y, 1450.0, -170.0, 1450.0, 170.0), seg(x, y, 1450.0, -170.0, 1535.0, -170.0), seg(x, y, 1450.0, 170.0, 1535.0, 170.0)),
+        bowl(x, y, 1535.0, -85.0, 85.0, 85.0),
+    )
+    min3(std.f32.min(b, l), std.f32.min(o1, o2), d) - 34.0
+}
+
+@export("tank_init")
+pub fn init(mut sdf: [f32]) {
+    for j in 0..SH {
+        for i in 0..SW {
+            sdf[j * SW + i] = word(i.to_f32() * 4.0 + 2.0, j.to_f32() * 4.0 + 2.0)
+        }
+    }
+}
+
+/// Bilinear distance sample at a pixel position.
+@inline
+pub fn dist(sdf: [f32], x: f32, y: f32) -> f32 {
+    let gx = std.f32.clamp(x * 0.25 - 0.5, 0.0, 478.0)
+    let gy = std.f32.clamp(y * 0.25 - 0.5, 0.0, 268.0)
+    let i = gx.to_u64()
+    let j = gy.to_u64()
+    let fx = gx - i.to_f32()
+    let fy = gy - j.to_f32()
+    let k = j * SW + i
+    let top = sdf[k] + (sdf[k + 1] - sdf[k]) * fx
+    let bot = sdf[k + SW] + (sdf[k + SW + 1] - sdf[k + SW]) * fx
+    top + (bot - top) * fy
+}
+
+@inline
+pub fn cell_of(v: f32, n: u64) -> u64 {
+    let c = std.f32.clamp(v * 0.05, 0.0, 9999.0).to_u64()
+    if c >= n { n - 1 } else { c }
+}
+
+test "strokes are solid and counters are open" {
+    assert word(300.0, 540.0) < 0.0
+    assert word(945.0, 540.0) > 0.0
+    assert word(100.0, 540.0) > 100.0
+}

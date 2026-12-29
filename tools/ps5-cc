@@ -1,0 +1,7 @@
+#!/bin/bash
+# BLOOD_CC wrapper: compile Blood's x86-64 ELF IR for the PS5 instead of Linux.
+out=()
+for a in "$@"; do case "$a" in
+  --target=x86_64-unknown-linux-musl) out+=(--target=x86_64-sie-ps5);;
+  *) out+=("$a");; esac; done
+exec "${BLOOD_LLVM_BIN:?}/clang" -femulated-tls -Wno-unused-command-line-argument "${out[@]}"
